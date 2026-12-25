@@ -1,3 +1,5 @@
-require './app'
+# frozen_string_literal: true
 
-run App.new
+require_relative 'app'
+
+run App.new(ServerList.new(ENV.fetch('MASTER_SERVERS_URL', 'https://master.ofpisnotdead.com/servers.txt')))

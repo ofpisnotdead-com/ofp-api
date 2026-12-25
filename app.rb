@@ -1,40 +1,43 @@
+# frozen_string_literal: true
+
 require 'rack'
-require 'cgi'
 require 'json'
 require 'ipaddr'
 require 'socket'
-require 'benchmark'
-require 'timeout'
 require 'resolv'
+require 'timeout'
+require_relative 'server_list'
 
-TIMEOUT_LIMIT = (0.1 .. 5)
+TIMEOUT_LIMIT = (0.1..5)
 
 def query_server(ip, port, timeout)
   socket = UDPSocket.new
   socket.connect(ip, port)
-  socket.send("\\status\\", 0)
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  socket.send('\\status\\', 0)
+  raise Timeout::Error unless socket.wait_readable(timeout)
 
-  data = nil
   # TODO: check if all data are received
-  bench = Benchmark.measure do
-    Timeout::timeout(timeout) do
-      data, _ = socket.recvfrom(4096)
-    end
-  end
+  data, = socket.recvfrom(4096)
+  replied_in = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  parse_status(data, replied_in)
+ensure
+  socket&.close
+end
 
+def parse_status(data, replied_in)
   # encode strange player/server names
-  data = data.encode('utf-8', invalid: :replace, undef: :replace)
-
-  data = data.split("\\")
+  data = data.encode('utf-8', invalid: :replace, undef: :replace).split('\\')
   data.delete_at(0)
-  raw_data = data[0..data.index("final")-1].each_slice(2).to_a.to_h
+  raw_data = data[0..(data.index('final') - 1)].each_slice(2).to_a.to_h
   raw_data['players'] = []
-  raw_data['replied_in'] = bench.real
+  raw_data['replied_in'] = replied_in
 
   (0..1000).each do |i|
-    break unless raw_data.keys.include?("player_#{i}")
+    break unless raw_data.key?("player_#{i}")
+
     player = {}
-    ['player', 'team', 'score', 'deaths'].each do |info|
+    %w[player team score deaths].each do |info|
       player[info] = raw_data.delete("#{info}_#{i}")
     end
     raw_data['players'] << player
@@ -45,36 +48,43 @@ end
 
 class App
   HEADERS = {
-    'Access-Control-Allow-Origin' => '*',
-    'Content-Type' => 'application/json'
-  }
+    'access-control-allow-origin' => '*',
+    'content-type' => 'application/json'
+  }.freeze
+
+  def initialize(servers)
+    @servers = servers
+  end
 
   def call(env)
-    query = CGI.parse(env["QUERY_STRING"])
-    timeout = 2
+    return [200, { 'content-type' => 'text/plain' }, ["ok\n"]] if env['PATH_INFO'] == '/healthz'
 
-    if query["timeout"]  and query["timeout"].is_a?(Array)
-      new_timeout = query["timeout"].first.to_f
+    ip, port = address(env['PATH_INFO'])
+    return error('unknown server') unless @servers.include?("#{ip}:#{port}")
 
-      if TIMEOUT_LIMIT.include?(new_timeout)
-        timeout = new_timeout
-      end
-    end
-
-    path = env["PATH_INFO"].delete('/')
-    ip, port = path.split(':')
-    ip = Resolv.getaddress(ip)
-    address = IPAddr.new(ip)
-    port = Integer(port) + 1
-
-    result = query_server(ip, port, timeout)
-
-    [200, HEADERS, [result.to_json]]
-  rescue IPAddr::InvalidAddressError, ArgumentError, Resolv::ResolvError
-    [400, HEADERS, [{'error' => 'invalid address'}.to_json]]
+    [200, HEADERS.dup, [query_server(ip, port + 1, timeout(env['QUERY_STRING'])).to_json]]
+  rescue ArgumentError, TypeError, Resolv::ResolvError
+    error('invalid address')
   rescue Timeout::Error
-    [400, HEADERS, [{'error' => 'timeout'}.to_json]]
+    error('timeout')
   rescue StandardError
-    [500, HEADERS, [{'error' => 'server error'}.to_json]]
+    [500, HEADERS.dup, [{ 'error' => 'server error' }.to_json]]
+  end
+
+  private
+
+  def address(path)
+    host, port = path.delete('/').split(':')
+    ip = IPAddr.new(Resolv.getaddress(host)).to_s
+    [ip, Integer(port)]
+  end
+
+  def timeout(query_string)
+    value = Array(Rack::Utils.parse_query(query_string.to_s)['timeout']).first.to_f
+    TIMEOUT_LIMIT.include?(value) ? value : 2
+  end
+
+  def error(message)
+    [400, HEADERS.dup, [{ 'error' => message }.to_json]]
   end
 end
